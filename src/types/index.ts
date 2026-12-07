@@ -10,10 +10,12 @@ export type { DetectionResult, DetectionStatus, ReadingAdvance, SemanticSearchRe
 export type { BroadcastTheme, VerseRenderData, VerseSegment, RenderOptions } from "./broadcast"
 export type {
   NdiAlphaMode,
+  NdiAvailability,
   NdiConfigEventPayload,
   NdiFrameRate,
   NdiFrameRequest,
   NdiResolution,
   NdiSessionInfo,
+  NdiSessionStatus,
   NdiStartRequest,
 } from "./ndi"

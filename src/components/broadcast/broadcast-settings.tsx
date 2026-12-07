@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from "react"
 import { invoke } from "@tauri-apps/api/core"
-import { emitTo, listen } from "@tauri-apps/api/event"
-import { availableMonitors, getAllWindows, type Monitor } from '@tauri-apps/api/window'
+import { availableMonitors, getAllWindows, type Monitor } from "@tauri-apps/api/window"
+import { toast } from "sonner"
 import {
   Dialog,
   DialogContent,
@@ -22,7 +22,15 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
 import { useBroadcastStore } from "@/stores"
-import type { NdiAlphaMode, NdiFrameRate, NdiResolution, NdiSessionInfo, NdiStartRequest } from "@/types"
+import type {
+  NdiAlphaMode,
+  NdiAvailability,
+  NdiFrameRate,
+  NdiResolution,
+  NdiSessionInfo,
+  NdiSessionStatus,
+  NdiStartRequest,
+} from "@/types"
 import {
   MonitorIcon,
   CastIcon,
@@ -30,6 +38,7 @@ import {
   EyeOffIcon,
   RefreshCwIcon,
   RadioIcon,
+  AlertCircleIcon,
 } from "lucide-react"
 
 type OutputType = "display" | "ndi"
@@ -52,15 +61,10 @@ const NDI_ALPHA_OPTIONS: Array<{ value: NdiAlphaMode; label: string }> = [
   { value: "premultipliedAlpha", label: "Premultiplied Alpha" },
 ]
 
-function ndiFrameRateToNumber(frameRate: NdiFrameRate): number {
-  switch (frameRate) {
-    case "fps24":
-      return 24
-    case "fps30":
-      return 30
-    case "fps60":
-      return 60
-  }
+function formatError(err: unknown): string {
+  if (typeof err === "string") return err
+  if (err instanceof Error) return err.message
+  return String(err)
 }
 
 export function BroadcastSettings({
@@ -72,8 +76,21 @@ export function BroadcastSettings({
 }) {
   const themes = useBroadcastStore((s) => s.themes)
   const activeThemeId = useBroadcastStore((s) => s.activeThemeId)
+  const altActiveThemeId = useBroadcastStore((s) => s.altActiveThemeId)
+  const mainNdiSession = useBroadcastStore((s) => s.ndiSessions.main)
+  const altNdiSession = useBroadcastStore((s) => s.ndiSessions.alt)
+  const ndiActive = mainNdiSession !== null
+  const altNdiActive = altNdiSession !== null
 
-  // Main output state
+  // Real native NDI SDK availability & live telemetry
+  const [ndiAvailability, setNdiAvailability] = useState<NdiAvailability | null>(null)
+  const [mainNdiStatus, setMainNdiStatus] = useState<NdiSessionStatus | null>(null)
+  const [altNdiStatus, setAltNdiStatus] = useState<NdiSessionStatus | null>(null)
+  const [mainError, setMainError] = useState<string | null>(null)
+  const [altError, setAltError] = useState<string | null>(null)
+  const [mainBusy, setMainBusy] = useState(false)
+  const [altBusy, setAltBusy] = useState(false)
+
   // Main output state
   const [mainEnabled, setMainEnabled] = useState(true)
   const [mainThemeId, setMainThemeId] = useState(activeThemeId)
@@ -83,13 +100,11 @@ export function BroadcastSettings({
   const [isPreviewOpen, setIsPreviewOpen] = useState(false)
   const [ndiSourceName, setNdiSourceName] = useState("Logos Output")
   const [ndiResolution, setNdiResolution] = useState<NdiResolution>("r1080p")
-  const [ndiFrameRate, setNdiFrameRate] = useState<NdiFrameRate>("fps24")
+  const [ndiFrameRate, setNdiFrameRate] = useState<NdiFrameRate>("fps30")
   const [ndiAlphaMode, setNdiAlphaMode] = useState<NdiAlphaMode>("straightAlpha")
-  const [ndiActive, setNdiActive] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
 
   // Alternate output state
-  const altActiveThemeId = useBroadcastStore((s) => s.altActiveThemeId)
   const [altEnabled, setAltEnabled] = useState(false)
   const [altThemeId, setAltThemeId] = useState(altActiveThemeId)
   const [altOutputType, setAltOutputType] = useState<OutputType>("ndi")
@@ -97,42 +112,17 @@ export function BroadcastSettings({
   const [altIsPreviewOpen, setAltIsPreviewOpen] = useState(false)
   const [altNdiSourceName, setAltNdiSourceName] = useState("Logos Alt")
   const [altNdiResolution, setAltNdiResolution] = useState<NdiResolution>("r1080p")
-  const [altNdiFrameRate, setAltNdiFrameRate] = useState<NdiFrameRate>("fps24")
+  const [altNdiFrameRate, setAltNdiFrameRate] = useState<NdiFrameRate>("fps30")
   const [altNdiAlphaMode, setAltNdiAlphaMode] = useState<NdiAlphaMode>("straightAlpha")
-  const [altNdiActive, setAltNdiActive] = useState(false)
 
-  const syncBroadcastOutput = useCallback(() => {
-    useBroadcastStore.getState().syncBroadcastOutput()
-  }, [])
-
-  const syncNdiConfigToOutput = useCallback(
-    (
-      outputId: string,
-      active: boolean,
-      frameRate: NdiFrameRate,
-      resolution: NdiResolution,
-    ) => {
-      const label = outputId === "alt" ? "broadcast-alt" : "broadcast"
-      const dims =
-        resolution === "r720p"
-          ? { width: 1280, height: 720 }
-          : resolution === "r4k"
-            ? { width: 3840, height: 2160 }
-            : { width: 1920, height: 1080 }
-      void emitTo(label, "broadcast:ndi-config", {
-        active,
-        fps: ndiFrameRateToNumber(frameRate),
-        width: dims.width,
-        height: dims.height,
-      }).catch(() => {})
-    },
-    [],
-  )
-
-  const reconcilePreviewState = useCallback(async (outputId: string = "main") => {
+  const reconcilePreviewState = useCallback(async (outputId: "main" | "alt" = "main") => {
     const label = outputId === "alt" ? "broadcast-alt" : "broadcast"
-    const windows = await getAllWindows()
-    return windows.some((w) => w.label === label)
+    try {
+      const windows = await getAllWindows()
+      return windows.some((w) => w.label === label)
+    } catch {
+      return false
+    }
   }, [])
 
   const fetchMonitors = useCallback(async () => {
@@ -144,41 +134,72 @@ export function BroadcastSettings({
         setSelectedMonitor("0")
       }
     } catch {
-      // Tauri command may not exist yet — use placeholder
       setMonitors([])
     } finally {
       setRefreshing(false)
     }
   }, [selectedMonitor])
 
-  useEffect(() => {
-    if (open) fetchMonitors()
-  }, [open, fetchMonitors])
+  const pollNdiStatus = useCallback(async () => {
+    try {
+      const [mainStatus, altStatus] = await Promise.all([
+        invoke<NdiSessionStatus | null>("get_ndi_status", { outputId: "main" }),
+        invoke<NdiSessionStatus | null>("get_ndi_status", { outputId: "alt" }),
+      ])
+      setMainNdiStatus(mainStatus)
+      setAltNdiStatus(altStatus)
 
-  // Sync theme selection with broadcast store
+      const store = useBroadcastStore.getState()
+      if (mainStatus?.active && !store.ndiSessions.main) {
+        store.setNdiSession("main", mainStatus)
+      } else if (!mainStatus?.active && store.ndiSessions.main) {
+        store.setNdiSession("main", null)
+      }
+      if (altStatus?.active && !store.ndiSessions.alt) {
+        store.setNdiSession("alt", altStatus)
+      } else if (!altStatus?.active && store.ndiSessions.alt) {
+        store.setNdiSession("alt", null)
+      }
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    void fetchMonitors()
+    void pollNdiStatus()
+    void reconcilePreviewState("main").then(setIsPreviewOpen)
+    void reconcilePreviewState("alt").then(setAltIsPreviewOpen)
+
+    void invoke<NdiAvailability>("check_ndi_availability")
+      .then((avail) => setNdiAvailability(avail))
+      .catch((err) =>
+        setNdiAvailability({
+          available: false,
+          sdkVersion: null,
+          libraryPath: null,
+          error: formatError(err),
+        }),
+      )
+
+    const intervalId = setInterval(() => {
+      void pollNdiStatus()
+      void reconcilePreviewState("main").then(setIsPreviewOpen)
+      void reconcilePreviewState("alt").then(setAltIsPreviewOpen)
+    }, 1000)
+
+    return () => clearInterval(intervalId)
+  }, [open, fetchMonitors, pollNdiStatus, reconcilePreviewState])
+
+  // Sync theme selections with broadcast store
   useEffect(() => {
     setMainThemeId(activeThemeId)
   }, [activeThemeId])
 
-  // Auto-start NDI on component mount when configured as main output
-useEffect(() => {
-  if (mainEnabled && outputType === "ndi" && !ndiActive) {
-    // Initiate NDI start silently
-    void handleToggleNdi()
-  }
-}, []);
-
   useEffect(() => {
-    if (!open || !isPreviewOpen) return
-
-    const intervalId = setInterval(() => {
-      void reconcilePreviewState()
-    }, 750)
-
-    return () => {
-      clearInterval(intervalId)
-    }
-  }, [open, isPreviewOpen, reconcilePreviewState])
+    setAltThemeId(altActiveThemeId)
+  }, [altActiveThemeId])
 
   const handleMainThemeChange = (id: string) => {
     setMainThemeId(id)
@@ -186,6 +207,7 @@ useEffect(() => {
   }
 
   const handleTogglePreview = async () => {
+    setMainError(null)
     try {
       if (isPreviewOpen) {
         await invoke("close_broadcast_window", { outputId: "main" })
@@ -199,49 +221,50 @@ useEffect(() => {
         setIsPreviewOpen(opened)
         if (!opened) return
         useBroadcastStore.getState().syncBroadcastOutputFor("main")
-        syncNdiConfigToOutput("main", ndiActive, ndiFrameRate, ndiResolution)
         setTimeout(() => {
           useBroadcastStore.getState().syncBroadcastOutputFor("main")
-        }, 150)
+        }, 250)
       }
-    } catch {
-      // Command may not exist yet
+    } catch (error) {
+      const msg = formatError(error)
+      setMainError(msg)
+      toast.error("Failed to toggle display window", { description: msg })
     }
   }
 
   const handleToggleNdi = async () => {
+    setMainError(null)
+    setMainBusy(true)
     try {
       if (ndiActive) {
         await invoke("stop_ndi", { outputId: "main" })
-        syncNdiConfigToOutput("main", false, ndiFrameRate, ndiResolution)
-        setNdiActive(false)
-        if (!isPreviewOpen) {
-          await invoke("close_broadcast_window", { outputId: "main" }).catch(() => {})
-        }
+        useBroadcastStore.getState().setNdiSession("main", null)
+        setMainNdiStatus(null)
+        toast.info("Main NDI output stopped")
       } else {
-        await invoke("ensure_broadcast_window", { outputId: "main" })
         const request: NdiStartRequest = {
           sourceName: ndiSourceName,
           resolution: ndiResolution,
           frameRate: ndiFrameRate,
           alphaMode: ndiAlphaMode,
         }
-        const session = await invoke<NdiSessionInfo>("start_ndi", { outputId: "main", request })
-        setNdiActive(true)
-        useBroadcastStore.getState().syncBroadcastOutputFor("main")
-        void emitTo("broadcast", "broadcast:ndi-config", {
-          active: true,
-          fps: session.fps,
-          width: session.width,
-          height: session.height,
-        }).catch(() => {})
-        setTimeout(() => {
-          useBroadcastStore.getState().syncBroadcastOutputFor("main")
-          syncNdiConfigToOutput("main", true, ndiFrameRate, ndiResolution)
-        }, 300)
+        const session = await invoke<NdiSessionInfo>("start_ndi", {
+          outputId: "main",
+          request,
+        })
+        useBroadcastStore.getState().setNdiSession("main", session)
+        await pollNdiStatus()
+        toast.success("NDI output started", {
+          description: `Streaming as "${session.ndiFullName}" (${session.width}×${session.height} @ ${session.fps}fps)`,
+        })
       }
-    } catch {
-      // Command may not exist yet
+    } catch (error) {
+      const msg = formatError(error)
+      setMainError(msg)
+      useBroadcastStore.getState().setNdiSession("main", null)
+      toast.error("Failed to start NDI", { description: msg })
+    } finally {
+      setMainBusy(false)
     }
   }
 
@@ -249,21 +272,13 @@ useEffect(() => {
     setMainEnabled(enabled)
     if (!enabled) {
       if (isPreviewOpen) {
-        try {
-          await invoke("close_broadcast_window", { outputId: "main" })
-        } catch {
-          console.error("Failed to close broadcast window")
-        }
+        await invoke("close_broadcast_window", { outputId: "main" }).catch(() => {})
         setIsPreviewOpen(false)
       }
       if (ndiActive) {
-        try {
-          await invoke("stop_ndi", { outputId: "main" })
-        } catch {
-          console.error("Failed to stop NDI")
-        }
-        syncNdiConfigToOutput("main", false, ndiFrameRate, ndiResolution)
-        setNdiActive(false)
+        await invoke("stop_ndi", { outputId: "main" }).catch(() => {})
+        useBroadcastStore.getState().setNdiSession("main", null)
+        setMainNdiStatus(null)
       }
     }
   }
@@ -276,6 +291,7 @@ useEffect(() => {
   }
 
   const handleAltTogglePreview = async () => {
+    setAltError(null)
     try {
       if (altIsPreviewOpen) {
         await invoke("close_broadcast_window", { outputId: "alt" })
@@ -289,49 +305,50 @@ useEffect(() => {
         setAltIsPreviewOpen(opened)
         if (!opened) return
         useBroadcastStore.getState().syncBroadcastOutputFor("alt")
-        syncNdiConfigToOutput("alt", altNdiActive, altNdiFrameRate, altNdiResolution)
         setTimeout(() => {
           useBroadcastStore.getState().syncBroadcastOutputFor("alt")
-        }, 150)
+        }, 250)
       }
     } catch (error) {
-      console.warn("Failed to toggle alt preview window", error)
+      const msg = formatError(error)
+      setAltError(msg)
+      toast.error("Failed to toggle alt display window", { description: msg })
     }
   }
 
   const handleAltToggleNdi = async () => {
+    setAltError(null)
+    setAltBusy(true)
     try {
       if (altNdiActive) {
         await invoke("stop_ndi", { outputId: "alt" })
-        syncNdiConfigToOutput("alt", false, altNdiFrameRate, altNdiResolution)
-        setAltNdiActive(false)
-        if (!altIsPreviewOpen) {
-          await invoke("close_broadcast_window", { outputId: "alt" }).catch(() => {})
-        }
+        useBroadcastStore.getState().setNdiSession("alt", null)
+        setAltNdiStatus(null)
+        toast.info("Alternate NDI output stopped")
       } else {
-        await invoke("ensure_broadcast_window", { outputId: "alt" })
         const request: NdiStartRequest = {
           sourceName: altNdiSourceName,
           resolution: altNdiResolution,
           frameRate: altNdiFrameRate,
           alphaMode: altNdiAlphaMode,
         }
-        const session = await invoke<NdiSessionInfo>("start_ndi", { outputId: "alt", request })
-        setAltNdiActive(true)
-        useBroadcastStore.getState().syncBroadcastOutputFor("alt")
-        void emitTo("broadcast-alt", "broadcast:ndi-config", {
-          active: true,
-          fps: session.fps,
-          width: session.width,
-          height: session.height,
-        }).catch(() => {})
-        setTimeout(() => {
-          useBroadcastStore.getState().syncBroadcastOutputFor("alt")
-          syncNdiConfigToOutput("alt", true, altNdiFrameRate, altNdiResolution)
-        }, 300)
+        const session = await invoke<NdiSessionInfo>("start_ndi", {
+          outputId: "alt",
+          request,
+        })
+        useBroadcastStore.getState().setNdiSession("alt", session)
+        await pollNdiStatus()
+        toast.success("Alternate NDI output started", {
+          description: `Streaming as "${session.ndiFullName}" (${session.width}×${session.height} @ ${session.fps}fps)`,
+        })
       }
     } catch (error) {
-      console.warn("Failed to toggle alt NDI", error)
+      const msg = formatError(error)
+      setAltError(msg)
+      useBroadcastStore.getState().setNdiSession("alt", null)
+      toast.error("Failed to start Alternate NDI", { description: msg })
+    } finally {
+      setAltBusy(false)
     }
   }
 
@@ -344,29 +361,53 @@ useEffect(() => {
       }
       if (altNdiActive) {
         await invoke("stop_ndi", { outputId: "alt" }).catch(() => {})
-        syncNdiConfigToOutput("alt", false, altNdiFrameRate, altNdiResolution)
-        setAltNdiActive(false)
+        useBroadcastStore.getState().setNdiSession("alt", null)
+        setAltNdiStatus(null)
       }
     }
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="sm:max-w-[700px] gap-4"
-        showCloseButton={true}
-      >
+      <DialogContent className="sm:max-w-[720px] gap-4" showCloseButton={true}>
         <DialogHeader>
-          <DialogTitle>Broadcast</DialogTitle>
-          <DialogDescription>
-            Configure two independent outputs with different themes.
-          </DialogDescription>
+          <div className="flex items-center justify-between pr-6">
+            <div>
+              <DialogTitle>Broadcast</DialogTitle>
+              <DialogDescription>
+                Configure two independent outputs with different themes.
+              </DialogDescription>
+            </div>
+            {ndiAvailability && (
+              <span
+                className={cn(
+                  "rounded-full border px-2 py-0.5 text-[0.65rem] font-medium",
+                  ndiAvailability.available
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                    : "border-destructive/40 bg-destructive/10 text-destructive",
+                )}
+                title={ndiAvailability.libraryPath ?? ndiAvailability.error ?? undefined}
+              >
+                {ndiAvailability.available
+                  ? ndiAvailability.sdkVersion?.split(" ").pop()
+                    ? `NDI SDK ${ndiAvailability.sdkVersion.split(" ").pop()}`
+                    : "NDI SDK Ready"
+                  : "NDI Unavailable"}
+              </span>
+            )}
+          </div>
         </DialogHeader>
+
+        {ndiAvailability && !ndiAvailability.available && ndiAvailability.error && (
+          <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
+            <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+            <span>{ndiAvailability.error}</span>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-4">
           {/* ── Main Output Card ── */}
           <div className="rounded-lg border border-border bg-card p-4 space-y-4">
-            {/* Card header */}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <MonitorIcon className="size-4 text-muted-foreground" />
@@ -376,25 +417,18 @@ useEffect(() => {
                 <span
                   className={cn(
                     "text-xs",
-                    mainEnabled ? "text-foreground" : "text-muted-foreground"
+                    mainEnabled ? "text-foreground" : "text-muted-foreground",
                   )}
                 >
                   {mainEnabled ? "On" : "Off"}
                 </span>
-                <Switch
-                  checked={mainEnabled}
-                  onCheckedChange={handleMainToggle}
-                />
+                <Switch checked={mainEnabled} onCheckedChange={handleMainToggle} />
               </div>
             </div>
 
-            {/* Theme selector */}
             <div className="space-y-1.5">
               <label className="text-xs text-muted-foreground">Theme</label>
-              <Select
-                value={mainThemeId}
-                onValueChange={handleMainThemeChange}
-              >
+              <Select value={mainThemeId} onValueChange={handleMainThemeChange}>
                 <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
@@ -408,11 +442,8 @@ useEffect(() => {
               </Select>
             </div>
 
-            {/* Output type toggle */}
             <div className="space-y-1.5">
-              <label className="text-xs text-muted-foreground">
-                Output Type
-              </label>
+              <label className="text-xs text-muted-foreground">Output Type</label>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   onClick={() => setOutputType("display")}
@@ -420,7 +451,7 @@ useEffect(() => {
                     "flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-all",
                     outputType === "display"
                       ? "border-lime-500/50 bg-lime-500/15 text-lime-400"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <MonitorIcon className="size-3.5" />
@@ -432,7 +463,7 @@ useEffect(() => {
                     "flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-all",
                     outputType === "ndi"
                       ? "border-lime-500/50 bg-lime-500/15 text-lime-400"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <RadioIcon className="size-3.5" />
@@ -441,14 +472,11 @@ useEffect(() => {
               </div>
             </div>
 
-            {/* Output-type-specific controls */}
             {outputType === "display" ? (
               <div className="space-y-3">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs text-muted-foreground">
-                      Target Monitor
-                    </label>
+                    <label className="text-xs text-muted-foreground">Target Monitor</label>
                     <Button
                       variant="ghost"
                       size="xs"
@@ -456,12 +484,7 @@ useEffect(() => {
                       onClick={fetchMonitors}
                       className="h-5 gap-1 px-1.5 text-[0.625rem] text-muted-foreground"
                     >
-                      <RefreshCwIcon
-                        className={cn(
-                          "size-3",
-                          refreshing && "animate-spin"
-                        )}
-                      />
+                      <RefreshCwIcon className={cn("size-3", refreshing && "animate-spin")} />
                       Refresh
                     </Button>
                   </div>
@@ -470,15 +493,10 @@ useEffect(() => {
                     onValueChange={setSelectedMonitor}
                     disabled={monitors.length === 0}
                   >
-                    <SelectTrigger
-                      className="w-full"
-                      disabled={monitors.length === 0}
-                    >
+                    <SelectTrigger className="w-full" disabled={monitors.length === 0}>
                       <SelectValue
                         placeholder={
-                          monitors.length === 0
-                            ? "No monitors detected"
-                            : "Select monitor"
+                          monitors.length === 0 ? "No monitors detected" : "Select monitor"
                         }
                       />
                     </SelectTrigger>
@@ -496,7 +514,7 @@ useEffect(() => {
                   variant="outline"
                   size="sm"
                   className="w-full gap-1.5"
-                  disabled={monitors.length === 0}
+                  disabled={monitors.length === 0 || !mainEnabled}
                   onClick={handleTogglePreview}
                 >
                   {isPreviewOpen ? (
@@ -519,6 +537,7 @@ useEffect(() => {
                     <label className="text-xs text-muted-foreground">Resolution</label>
                     <Select
                       value={ndiResolution}
+                      disabled={ndiActive}
                       onValueChange={(value) => setNdiResolution(value as NdiResolution)}
                     >
                       <SelectTrigger className="w-full">
@@ -538,6 +557,7 @@ useEffect(() => {
                     <label className="text-xs text-muted-foreground">Frame Rate</label>
                     <Select
                       value={ndiFrameRate}
+                      disabled={ndiActive}
                       onValueChange={(value) => setNdiFrameRate(value as NdiFrameRate)}
                     >
                       <SelectTrigger className="w-full">
@@ -558,6 +578,7 @@ useEffect(() => {
                   <label className="text-xs text-muted-foreground">Alpha Channel</label>
                   <Select
                     value={ndiAlphaMode}
+                    disabled={ndiActive}
                     onValueChange={(value) => setNdiAlphaMode(value as NdiAlphaMode)}
                   >
                     <SelectTrigger className="w-full">
@@ -577,32 +598,48 @@ useEffect(() => {
                   <label className="text-xs text-muted-foreground">Source Name</label>
                   <Input
                     value={ndiSourceName}
+                    disabled={ndiActive}
                     onChange={(e) => setNdiSourceName(e.target.value)}
                     placeholder="Logos Output"
                   />
                 </div>
+
                 <Button
                   variant="outline"
                   size="sm"
+                  disabled={mainBusy || !mainEnabled || ndiAvailability?.available === false}
                   className={cn(
                     "w-full gap-1.5",
                     ndiActive &&
-                    "border-emerald-500/50 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-400"
+                      "border-emerald-500/50 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-400",
                   )}
                   onClick={handleToggleNdi}
                 >
-                  {ndiActive ? (
-                    <>
-                      <CastIcon className="size-3.5" />
-                      Stop NDI
-                    </>
-                  ) : (
-                    <>
-                      <CastIcon className="size-3.5" />
-                      Start NDI
-                    </>
-                  )}
+                  <CastIcon className="size-3.5" />
+                  {ndiActive ? "Stop NDI" : "Start NDI"}
                 </Button>
+
+                {ndiActive && mainNdiStatus && (
+                  <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-2 text-[0.7rem] space-y-1">
+                    <div className="flex items-center gap-1.5 font-medium text-emerald-400">
+                      <span className="size-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="truncate" title={mainNdiStatus.ndiFullName}>
+                        {mainNdiStatus.ndiFullName}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-muted-foreground">
+                      <span>
+                        {mainNdiStatus.connections}{" "}
+                        {mainNdiStatus.connections === 1 ? "receiver" : "receivers"}
+                      </span>
+                      <span>{mainNdiStatus.framesSent.toLocaleString()} frames</span>
+                    </div>
+                  </div>
+                )}
+
+                {mainError && (
+                  <p className="text-[0.7rem] text-destructive break-words">{mainError}</p>
+                )}
               </div>
             )}
           </div>
@@ -615,7 +652,12 @@ useEffect(() => {
                 <span className="text-sm font-medium">Alternate Output</span>
               </div>
               <div className="flex items-center gap-2">
-                <span className={cn("text-xs", altEnabled ? "text-foreground" : "text-muted-foreground")}>
+                <span
+                  className={cn(
+                    "text-xs",
+                    altEnabled ? "text-foreground" : "text-muted-foreground",
+                  )}
+                >
                   {altEnabled ? "On" : "Off"}
                 </span>
                 <Switch checked={altEnabled} onCheckedChange={handleAltToggle} />
@@ -625,10 +667,14 @@ useEffect(() => {
             <div className="space-y-1.5">
               <label className="text-xs text-muted-foreground">Theme</label>
               <Select value={altThemeId} onValueChange={handleAltThemeChange}>
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
                 <SelectContent>
                   {themes.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+                    <SelectItem key={t.id} value={t.id}>
+                      {t.name}
+                    </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -643,7 +689,7 @@ useEffect(() => {
                     "flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-all",
                     altOutputType === "display"
                       ? "border-lime-500/50 bg-lime-500/15 text-lime-400"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <MonitorIcon className="size-3.5" />
@@ -655,7 +701,7 @@ useEffect(() => {
                     "flex items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-medium transition-all",
                     altOutputType === "ndi"
                       ? "border-lime-500/50 bg-lime-500/15 text-lime-400"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground",
                   )}
                 >
                   <RadioIcon className="size-3.5" />
@@ -669,14 +715,28 @@ useEffect(() => {
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
                     <label className="text-xs text-muted-foreground">Target Monitor</label>
-                    <Button variant="ghost" size="xs" disabled={refreshing} onClick={fetchMonitors} className="h-5 gap-1 px-1.5 text-[0.625rem] text-muted-foreground">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={refreshing}
+                      onClick={fetchMonitors}
+                      className="h-5 gap-1 px-1.5 text-[0.625rem] text-muted-foreground"
+                    >
                       <RefreshCwIcon className={cn("size-3", refreshing && "animate-spin")} />
                       Refresh
                     </Button>
                   </div>
-                  <Select value={altSelectedMonitor} onValueChange={setAltSelectedMonitor} disabled={monitors.length === 0}>
+                  <Select
+                    value={altSelectedMonitor}
+                    onValueChange={setAltSelectedMonitor}
+                    disabled={monitors.length === 0}
+                  >
                     <SelectTrigger className="w-full" disabled={monitors.length === 0}>
-                      <SelectValue placeholder={monitors.length === 0 ? "No monitors detected" : "Select monitor"} />
+                      <SelectValue
+                        placeholder={
+                          monitors.length === 0 ? "No monitors detected" : "Select monitor"
+                        }
+                      />
                     </SelectTrigger>
                     <SelectContent>
                       {monitors.map((m, i) => (
@@ -687,8 +747,24 @@ useEffect(() => {
                     </SelectContent>
                   </Select>
                 </div>
-                <Button variant="outline" size="sm" className="w-full gap-1.5" disabled={monitors.length === 0} onClick={handleAltTogglePreview}>
-                  {altIsPreviewOpen ? (<><EyeOffIcon className="size-3.5" />Close Preview</>) : (<><EyeIcon className="size-3.5" />Open Preview</>)}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full gap-1.5"
+                  disabled={monitors.length === 0 || !altEnabled}
+                  onClick={handleAltTogglePreview}
+                >
+                  {altIsPreviewOpen ? (
+                    <>
+                      <EyeOffIcon className="size-3.5" />
+                      Close Preview
+                    </>
+                  ) : (
+                    <>
+                      <EyeIcon className="size-3.5" />
+                      Open Preview
+                    </>
+                  )}
                 </Button>
               </div>
             ) : (
@@ -696,44 +772,107 @@ useEffect(() => {
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <label className="text-xs text-muted-foreground">Resolution</label>
-                    <Select value={altNdiResolution} onValueChange={(v) => setAltNdiResolution(v as NdiResolution)}>
-                      <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                    <Select
+                      value={altNdiResolution}
+                      disabled={altNdiActive}
+                      onValueChange={(v) => setAltNdiResolution(v as NdiResolution)}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
                       <SelectContent>
-                        {NDI_RESOLUTION_OPTIONS.map((o) => (<SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>))}
+                        {NDI_RESOLUTION_OPTIONS.map((o) => (
+                          <SelectItem key={o.value} value={o.value}>
+                            {o.label}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs text-muted-foreground">Frame Rate</label>
-                    <Select value={altNdiFrameRate} onValueChange={(v) => setAltNdiFrameRate(v as NdiFrameRate)}>
-                      <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                    <Select
+                      value={altNdiFrameRate}
+                      disabled={altNdiActive}
+                      onValueChange={(v) => setAltNdiFrameRate(v as NdiFrameRate)}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
                       <SelectContent>
-                        {NDI_FRAME_RATE_OPTIONS.map((o) => (<SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>))}
+                        {NDI_FRAME_RATE_OPTIONS.map((o) => (
+                          <SelectItem key={o.value} value={o.value}>
+                            {o.label}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs text-muted-foreground">Alpha Channel</label>
-                  <Select value={altNdiAlphaMode} onValueChange={(v) => setAltNdiAlphaMode(v as NdiAlphaMode)}>
-                    <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                  <Select
+                    value={altNdiAlphaMode}
+                    disabled={altNdiActive}
+                    onValueChange={(v) => setAltNdiAlphaMode(v as NdiAlphaMode)}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
                     <SelectContent>
-                      {NDI_ALPHA_OPTIONS.map((o) => (<SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>))}
+                      {NDI_ALPHA_OPTIONS.map((o) => (
+                        <SelectItem key={o.value} value={o.value}>
+                          {o.label}
+                        </SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs text-muted-foreground">Source Name</label>
-                  <Input value={altNdiSourceName} onChange={(e) => setAltNdiSourceName(e.target.value)} placeholder="Logos Alt" />
+                  <Input
+                    value={altNdiSourceName}
+                    disabled={altNdiActive}
+                    onChange={(e) => setAltNdiSourceName(e.target.value)}
+                    placeholder="Logos Alt"
+                  />
                 </div>
                 <Button
                   variant="outline"
                   size="sm"
-                  className={cn("w-full gap-1.5", altNdiActive && "border-emerald-500/50 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-400")}
+                  disabled={altBusy || !altEnabled || ndiAvailability?.available === false}
+                  className={cn(
+                    "w-full gap-1.5",
+                    altNdiActive &&
+                      "border-emerald-500/50 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-400",
+                  )}
                   onClick={handleAltToggleNdi}
                 >
-                  {altNdiActive ? (<><CastIcon className="size-3.5" />Stop NDI</>) : (<><CastIcon className="size-3.5" />Start NDI</>)}
+                  <CastIcon className="size-3.5" />
+                  {altNdiActive ? "Stop NDI" : "Start NDI"}
                 </Button>
+
+                {altNdiActive && altNdiStatus && (
+                  <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-2 text-[0.7rem] space-y-1">
+                    <div className="flex items-center gap-1.5 font-medium text-emerald-400">
+                      <span className="size-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="truncate" title={altNdiStatus.ndiFullName}>
+                        {altNdiStatus.ndiFullName}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-muted-foreground">
+                      <span>
+                        {altNdiStatus.connections}{" "}
+                        {altNdiStatus.connections === 1 ? "receiver" : "receivers"}
+                      </span>
+                      <span>{altNdiStatus.framesSent.toLocaleString()} frames</span>
+                    </div>
+                  </div>
+                )}
+
+                {altError && (
+                  <p className="text-[0.7rem] text-destructive break-words">{altError}</p>
+                )}
               </div>
             )}
           </div>

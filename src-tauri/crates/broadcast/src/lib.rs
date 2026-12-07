@@ -14,11 +14,10 @@
 mod settings;
 pub mod ndi;
 
-use once_cell::sync::Lazy;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// Global NDI runtime, created at app start.
-static NDI_RUNTIME: Lazy<Mutex<Option<ndi::NdiRuntime>>> = Lazy::new(|| Mutex::new(None));
+static NDI_RUNTIME: LazyLock<Mutex<Option<ndi::NdiRuntime>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Initialize NDI with default or persisted config. Called from the Tauri entry point.
 pub fn initialize_ndi() -> Result<(), String> {

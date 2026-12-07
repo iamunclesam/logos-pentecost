@@ -4,9 +4,12 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
-use logos_broadcast::ndi::{NdiRuntime, NdiSessionInfo, NdiStartRequest};
+use logos_broadcast::ndi::{
+    self, NdiAvailability, NdiRuntime, NdiSessionInfo, NdiSessionStatus, NdiStartRequest,
+};
 
 /// Map `output_id` ("main" | "alt") to Tauri window label.
 fn window_label(output_id: &str) -> &'static str {
@@ -90,7 +93,7 @@ pub fn open_broadcast_window(
     let pos = monitor.position();
     let size = monitor.size();
 
-    // If window already exists (e.g. hidden for NDI), reuse it
+    // If window already exists, move/resize and show it on the selected monitor
     if let Some(window) = app.get_webview_window(label) {
         window
             .set_position(tauri::Position::Physical(tauri::PhysicalPosition {
@@ -136,21 +139,17 @@ pub fn open_broadcast_window(
 pub fn close_broadcast_window(
     app: tauri::AppHandle,
     output_id: String,
-    runtime: State<'_, Mutex<NdiRuntime>>,
 ) -> Result<(), String> {
     let label = window_label(&output_id);
     if let Some(window) = app.get_webview_window(label) {
-        let ndi_active = runtime
-            .lock()
-            .map_err(|e| e.to_string())?
-            .is_active(&output_id);
-        if ndi_active {
-            window.hide().map_err(|e| e.to_string())?;
-        } else {
-            window.close().map_err(|e| e.to_string())?;
-        }
+        window.close().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn check_ndi_availability() -> NdiAvailability {
+    ndi::check_availability()
 }
 
 #[tauri::command]
@@ -172,29 +171,13 @@ pub fn stop_ndi(output_id: String, runtime: State<'_, Mutex<NdiRuntime>>) -> Res
     Ok(())
 }
 
-#[derive(Serialize)]
-pub struct NdiStatusResponse {
-    pub active: bool,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-}
-
 #[tauri::command]
 pub fn get_ndi_status(
     output_id: String,
     runtime: State<'_, Mutex<NdiRuntime>>,
-) -> Result<Option<NdiStatusResponse>, String> {
+) -> Result<Option<NdiSessionStatus>, String> {
     let runtime = runtime.lock().map_err(|e| e.to_string())?;
-    match runtime.current_info(&output_id) {
-        Some(info) => Ok(Some(NdiStatusResponse {
-            active: true,
-            width: info.width,
-            height: info.height,
-            fps: info.fps,
-        })),
-        None => Ok(None),
-    }
+    Ok(runtime.current_status(&output_id))
 }
 
 #[tauri::command]
@@ -208,5 +191,39 @@ pub fn push_ndi_frame(
     let mut runtime = runtime.lock().map_err(|e| e.to_string())?;
     runtime
         .send_frame_rgba(&request.output_id, request.width, request.height, &rgba_data)
+        .map_err(|e| e.to_string())
+}
+
+/// High-throughput zero-base64 binary frame submission over Tauri v2 raw IPC.
+/// Expects raw RGBA bytes as the request body and headers:
+/// `x-output-id`, `x-width`, `x-height`.
+#[tauri::command]
+pub fn push_ndi_frame_raw(
+    request: Request<'_>,
+    runtime: State<'_, Mutex<NdiRuntime>>,
+) -> Result<(), String> {
+    let headers = request.headers();
+    let output_id = headers
+        .get("x-output-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("main");
+    let width: u32 = headers
+        .get("x-width")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "missing or invalid x-width header".to_string())?;
+    let height: u32 = headers
+        .get("x-height")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "missing or invalid x-height header".to_string())?;
+
+    let InvokeBody::Raw(rgba_data) = request.body() else {
+        return Err("expected raw RGBA binary body".to_string());
+    };
+
+    let mut runtime = runtime.lock().map_err(|e| e.to_string())?;
+    runtime
+        .send_frame_rgba(output_id, width, height, rgba_data)
         .map_err(|e| e.to_string())
 }

@@ -1,7 +1,7 @@
 import { create } from "zustand"
 import { emitTo } from "@tauri-apps/api/event"
 import { load, type Store } from "@tauri-apps/plugin-store"
-import type { BroadcastTheme, VerseRenderData } from "@/types"
+import type { BroadcastTheme, NdiSessionInfo, VerseRenderData } from "@/types"
 import { BUILTIN_THEMES } from "@/lib/builtin-themes"
 
 type SelectedElement = "verse" | "reference" | null
@@ -12,6 +12,7 @@ interface BroadcastState {
   altActiveThemeId: string
   isLive: boolean
   liveVerse: VerseRenderData | null
+  ndiSessions: Record<"main" | "alt", NdiSessionInfo | null>
 
   // Designer state
   isDesignerOpen: boolean
@@ -34,6 +35,7 @@ interface BroadcastState {
   setLiveVerse: (verse: VerseRenderData | null) => void
   syncBroadcastOutput: () => void
   syncBroadcastOutputFor: (outputId: string) => void
+  setNdiSession: (outputId: "main" | "alt", session: NdiSessionInfo | null) => void
 
   // Designer actions
   setDesignerOpen: (open: boolean) => void
@@ -100,6 +102,7 @@ export const useBroadcastStore = create<BroadcastState>((set, get) => ({
   altActiveThemeId: BUILTIN_THEMES[0].id,
   isLive: false,
   liveVerse: null,
+  ndiSessions: { main: null, alt: null },
   isDesignerOpen: false,
   editingThemeId: null,
   renamingThemeId: null,
@@ -182,6 +185,13 @@ export const useBroadcastStore = create<BroadcastState>((set, get) => ({
     get().syncBroadcastOutputFor("main")
     get().syncBroadcastOutputFor("alt")
   },
+  setNdiSession: (outputId, session) =>
+    set((s) => ({
+      ndiSessions: {
+        ...s.ndiSessions,
+        [outputId]: session,
+      },
+    })),
   setActiveTheme: (activeThemeId) => {
     set({ activeThemeId })
     get().syncBroadcastOutputFor("main")

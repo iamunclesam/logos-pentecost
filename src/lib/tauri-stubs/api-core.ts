@@ -115,6 +115,23 @@ if (typeof window !== "undefined" && !isTauri()) {
       case "plugin:window|available_monitors":
       case "plugin:window|get_all_windows":
         return []
+      case "check_ndi_availability":
+        return {
+          available: false,
+          sdkVersion: null,
+          libraryPath: null,
+          error: "NDI requires the native Logos desktop app (`bun run tauri dev`), not the browser preview.",
+        }
+      case "get_ndi_status":
+        return null
+      case "start_ndi":
+        throw new Error(
+          "NDI requires the native Logos desktop app (`bun run tauri dev`), not the browser preview.",
+        )
+      case "stop_ndi":
+      case "push_ndi_frame":
+      case "push_ndi_frame_raw":
+        return {}
       case "plugin:event|listen":
         return Math.floor(Math.random() * 100000) + 1
       case "plugin:event|emit":
