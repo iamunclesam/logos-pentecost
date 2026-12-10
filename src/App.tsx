@@ -4,11 +4,16 @@ import { useNdiOutput } from "@/hooks/use-ndi-output"
 import { TutorialOverlay } from "@/components/tutorial/tutorial-overlay"
 import { Toaster } from "sonner"
 
+function NdiOutputBridge() {
+  useNdiOutput()
+  return null
+}
+
 export function App() {
   useRemoteControl()
-  useNdiOutput()
   return (
     <>
+      <NdiOutputBridge />
       <Dashboard />
       <TutorialOverlay />
       <Toaster position="bottom-right" />

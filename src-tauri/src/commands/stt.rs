@@ -172,7 +172,7 @@ pub async fn start_transcription(
             // device vanishes. The outer loop polls this (and frame silence)
             // to detect loss and rebuild the capture once the device returns.
             let device_lost = Arc::new(AtomicBool::new(false));
-            let mut frame_count: u64 = 0;
+            let mut samples_since_level: usize = 0;
             let mut announced_lost = false;
 
             // Outer loop: rebuild `AudioCapture` whenever the device is lost
@@ -259,11 +259,12 @@ pub async fn start_transcription(
                     match audio_rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(frame) => {
                             last_frame_at = Instant::now();
-                            frame_count += 1;
+                            samples_since_level += frame.samples.len();
 
-                            // (a) Compute audio levels at ~15 Hz
-                            //     At 16 kHz with ~1024-sample frames, every 4th frame is ~15 Hz.
-                            if frame_count % 4 == 0 {
+                            // (a) Compute audio levels at ~15 Hz (~1024 samples at 16 kHz)
+                            //     regardless of OS audio callback buffer size.
+                            if samples_since_level >= 1024 {
+                                samples_since_level = 0;
                                 let level = logos_audio::meter::compute_level(&frame.samples);
                                 let _ = fan_app.emit(
                                     EVENT_AUDIO_LEVEL,
@@ -301,15 +302,19 @@ pub async fn start_transcription(
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TranscriptEvent>(64);
 
     let conn_active = stt_active.clone();
+    let provider_app = app.clone();
     let provider_log_name = stt_provider.name().to_string();
 
     // Task A: run the STT provider (Deepgram WS+REST or Whisper local).
     tauri::async_runtime::spawn(async move {
         let result = stt_provider.start(audio_send_rx, event_tx).await;
+        let was_active = conn_active.swap(false, Ordering::SeqCst);
         if let Err(e) = result {
             log::error!("[STT-{provider_log_name}] Provider failed: {e}");
+            let _ = provider_app.emit("stt_error", e.to_string());
+        } else if was_active {
+            let _ = provider_app.emit("stt_disconnected", ());
         }
-        conn_active.store(false, Ordering::SeqCst);
         log::info!("[STT-{provider_log_name}] Provider task exited");
     });
 

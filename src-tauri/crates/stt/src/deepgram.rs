@@ -190,8 +190,12 @@ impl DeepgramClient {
         // Track unexpected disconnects so try_connect returns Err and triggers reconnection.
         let send_error_flag = Arc::new(AtomicBool::new(false));
         let recv_error_flag = Arc::new(AtomicBool::new(false));
+        let session_closed = Arc::new(AtomicBool::new(false));
         let send_err = send_error_flag.clone();
         let recv_err = recv_error_flag.clone();
+        let writer_closed = session_closed.clone();
+        let reader_closed = session_closed.clone();
+        let receiver_closed = session_closed.clone();
 
         // Split the sender into two parts to avoid blocking the tokio runtime:
         // 1. A blocking thread reads audio from crossbeam → sends to a tokio channel
@@ -222,6 +226,9 @@ impl DeepgramClient {
                 loop {
                     if cancelled.load(Ordering::SeqCst) {
                         let _ = ws_tx.blocking_send(WsCommand::Close);
+                        break;
+                    }
+                    if reader_closed.load(Ordering::SeqCst) {
                         break;
                     }
 
@@ -272,11 +279,15 @@ impl DeepgramClient {
         // Part 2: Async task writes to WebSocket (non-blocking, doesn't starve tokio)
         let ws_writer = tokio::spawn(async move {
             while let Some(cmd) = ws_rx.recv().await {
+                if writer_closed.load(Ordering::SeqCst) {
+                    break;
+                }
                 match cmd {
                     WsCommand::Audio(data) => {
                         if let Err(e) = write.send(Message::Binary(data.into())).await {
                             log::error!("DeepgramClient ws_writer: send error: {e}");
                             send_err.store(true, Ordering::SeqCst);
+                            writer_closed.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -285,6 +296,7 @@ impl DeepgramClient {
                         if let Err(e) = write.send(Message::Text(ka.into())).await {
                             log::error!("DeepgramClient ws_writer: keepalive error: {e}");
                             send_err.store(true, Ordering::SeqCst);
+                            writer_closed.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -292,6 +304,7 @@ impl DeepgramClient {
                         let close_msg = serde_json::json!({"type": "CloseStream"}).to_string();
                         let _ = write.send(Message::Text(close_msg.into())).await;
                         let _ = write.close().await;
+                        writer_closed.store(true, Ordering::SeqCst);
                         break;
                     }
                 }
@@ -311,8 +324,21 @@ impl DeepgramClient {
                             log::warn!("DeepgramClient receiver: parse error: {e}");
                         }
                     }
-                    Ok(Message::Close(_)) => {
-                        log::info!("DeepgramClient receiver: server closed connection");
+                    Ok(Message::Close(frame)) => {
+                        let reason = frame.as_ref().map_or_else(
+                            || "no close frame".to_string(),
+                            |f| format!("code={}, reason={}", f.code, f.reason),
+                        );
+                        if recv_cancelled.load(Ordering::SeqCst) {
+                            log::info!("DeepgramClient receiver: server closed connection ({reason})");
+                        } else {
+                            log::warn!(
+                                "DeepgramClient receiver: server closed connection unexpectedly ({reason})"
+                            );
+                            recv_err.store(true, Ordering::SeqCst);
+                        }
+                        receiver_closed.store(true, Ordering::SeqCst);
+                        let _ = ws_tx.send(WsCommand::Close).await;
                         break;
                     }
                     Ok(_) => {
@@ -321,6 +347,8 @@ impl DeepgramClient {
                     Err(e) => {
                         log::error!("DeepgramClient receiver: WebSocket error: {e}");
                         recv_err.store(true, Ordering::SeqCst);
+                        receiver_closed.store(true, Ordering::SeqCst);
+                        let _ = ws_tx.send(WsCommand::Close).await;
                         let _ = event_tx
                             .send(TranscriptEvent::Error(format!("WebSocket error: {e}")))
                             .await;
@@ -349,6 +377,22 @@ impl DeepgramClient {
     }
 }
 
+fn extract_server_error(json: &serde_json::Value, msg_type: &str) -> Option<String> {
+    if msg_type == "Error" {
+        let msg = json
+            .get("description")
+            .or_else(|| json.get("message"))
+            .or_else(|| json.get("err_msg"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Deepgram reported an error");
+        return Some(msg.to_string());
+    }
+    json.get("err_msg")
+        .or_else(|| json.get("err_code"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
 /// Parse a Deepgram JSON response and send the corresponding `TranscriptEvent`.
 async fn parse_and_send(
     text: &str,
@@ -374,7 +418,12 @@ async fn parse_and_send(
         }
         "Results" => { /* continue parsing below */ }
         _ => {
-            // Metadata, etc. — ignore silently.
+            if let Some(err_msg) = extract_server_error(&json, msg_type) {
+                log::error!("DeepgramClient server error: {err_msg} (raw={text})");
+                let _ = event_tx
+                    .send(TranscriptEvent::Error(format!("Deepgram error: {err_msg}")))
+                    .await;
+            }
             return Ok(());
         }
     }
@@ -474,6 +523,7 @@ impl SttProvider for DeepgramClient {
             let flush_interval = std::time::Duration::from_secs(5);
             let mut last_flush = std::time::Instant::now();
             let cancelled = self.cancelled.clone();
+            let mut rest_error_reported = false;
 
             loop {
                 if cancelled.load(Ordering::SeqCst) {
@@ -487,12 +537,21 @@ impl SttProvider for DeepgramClient {
                         if last_flush.elapsed() >= flush_interval && !audio_buffer.is_empty() {
                             match rest_client.transcribe(&audio_buffer).await {
                                 Ok(events) => {
+                                    rest_error_reported = false;
                                     for evt in events {
                                         let _ = event_tx.send(evt).await;
                                     }
                                 }
                                 Err(e) => {
                                     log::error!("[STT-REST] Transcription failed: {e}");
+                                    if !rest_error_reported {
+                                        rest_error_reported = true;
+                                        let _ = event_tx
+                                            .send(TranscriptEvent::Error(format!(
+                                                "Deepgram transcription failed: {e}"
+                                            )))
+                                            .await;
+                                    }
                                 }
                             }
                             audio_buffer.clear();
@@ -503,12 +562,21 @@ impl SttProvider for DeepgramClient {
                         if last_flush.elapsed() >= flush_interval && !audio_buffer.is_empty() {
                             match rest_client.transcribe(&audio_buffer).await {
                                 Ok(events) => {
+                                    rest_error_reported = false;
                                     for evt in events {
                                         let _ = event_tx.send(evt).await;
                                     }
                                 }
                                 Err(e) => {
                                     log::error!("[STT-REST] Transcription failed: {e}");
+                                    if !rest_error_reported {
+                                        rest_error_reported = true;
+                                        let _ = event_tx
+                                            .send(TranscriptEvent::Error(format!(
+                                                "Deepgram transcription failed: {e}"
+                                            )))
+                                            .await;
+                                    }
                                 }
                             }
                             audio_buffer.clear();
@@ -529,5 +597,45 @@ impl SttProvider for DeepgramClient {
 
     fn name(&self) -> &'static str {
         "deepgram"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn parse_and_send_emits_server_error_events() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let payload = r#"{"type":"Error","description":"Invalid audio format"}"#;
+        parse_and_send(payload, &tx).await.unwrap();
+
+        let evt = rx.recv().await.expect("expected error event");
+        match evt {
+            TranscriptEvent::Error(msg) => assert!(msg.contains("Invalid audio format")),
+            other => panic!("expected Error event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_and_send_emits_final_results() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let payload = r#"{"type":"Results","is_final":true,"speech_final":true,"channel":{"alternatives":[{"transcript":"For God so loved the world","confidence":0.98,"words":[]}]}}"#;
+        parse_and_send(payload, &tx).await.unwrap();
+
+        let evt = rx.recv().await.expect("expected final event");
+        match evt {
+            TranscriptEvent::Final {
+                transcript,
+                confidence,
+                speech_final,
+                ..
+            } => {
+                assert_eq!(transcript, "For God so loved the world");
+                assert!((confidence - 0.98).abs() < 1e-6);
+                assert!(speech_final);
+            }
+            other => panic!("expected Final event, got {other:?}"),
+        }
     }
 }

@@ -49,6 +49,22 @@ interface BroadcastState {
   setRenamingTheme: (id: string | null) => void
 }
 
+function areVerseRenderDataEqual(
+  a: VerseRenderData | null,
+  b: VerseRenderData | null
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (a.reference !== b.reference || a.segments.length !== b.segments.length) {
+    return false
+  }
+  return a.segments.every(
+    (seg, idx) =>
+      seg.verseNumber === b.segments[idx].verseNumber &&
+      seg.text === b.segments[idx].text
+  )
+}
+
 function setNestedValue(obj: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {
   const keys = path.split(".")
   const isIndex = (key: string) => /^\d+$/.test(key)
@@ -202,6 +218,7 @@ export const useBroadcastStore = create<BroadcastState>((set, get) => ({
   },
   setLive: (isLive) => set({ isLive }),
   setLiveVerse: (liveVerse) => {
+    if (areVerseRenderDataEqual(get().liveVerse, liveVerse)) return
     set({ liveVerse })
     get().syncBroadcastOutput()
   },

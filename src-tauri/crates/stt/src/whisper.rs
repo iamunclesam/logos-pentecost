@@ -20,13 +20,25 @@ use crate::types::{TranscriptEvent, Word};
 /// Maximum audio buffer before force-flushing to inference (10 seconds at 16 kHz).
 const MAX_BUFFER_SAMPLES: usize = 16_000 * 10;
 
-/// Minimum audio buffer for inference (1.0 seconds).
-/// Whisper warns "input is too short" below 1s.
-const MIN_BUFFER_SAMPLES: usize = 16_000;
+/// Minimum speech duration worth transcribing (0.4s at 16 kHz).
+/// Shorter segments are zero-padded to [`WHISPER_MIN_SAMPLES`] before inference.
+const MIN_BUFFER_SAMPLES: usize = 6_400;
 
-/// Convert i16 PCM samples to f32 in [-1.0, 1.0] range.
-fn i16_to_f32(samples: &[i16]) -> Vec<f32> {
-    samples.iter().map(|&s| f32::from(s) / 32768.0).collect()
+/// Minimum buffer length expected by whisper.cpp (1.0s at 16 kHz).
+const WHISPER_MIN_SAMPLES: usize = 16_000;
+
+/// Fixed frame size fed to VAD (64ms at 16 kHz) so frame-based VAD timings are
+/// independent of the OS audio callback size (e.g. 170-sample `CoreAudio` callbacks).
+const VAD_FRAME_SAMPLES: usize = 1024;
+
+/// Convert i16 PCM samples to f32 in [-1.0, 1.0] range, padding to at least
+/// [`WHISPER_MIN_SAMPLES`] so Whisper does not reject short utterances.
+fn prepare_whisper_audio(samples: &[i16]) -> Vec<f32> {
+    let mut audio_f32: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+    if audio_f32.len() < WHISPER_MIN_SAMPLES {
+        audio_f32.resize(WHISPER_MIN_SAMPLES, 0.0);
+    }
+    audio_f32
 }
 
 /// Extract transcript text, words, and average confidence from Whisper state.
@@ -140,80 +152,102 @@ impl SttProvider for WhisperProvider {
         let vad_handle = tokio::task::spawn_blocking(move || {
             use logos_audio::{AudioFrame, Vad, VadConfig, VadTransition};
 
-            // Higher thresholds than default to avoid sending near-silence
-            // to Whisper (which causes hallucinations).
+            // Calibrated for 1024-sample (64ms) frames and quiet church/pulpit mics
+            // whose RMS sits in 0.003-0.02 (matching the UI LevelMeter curve).
             let vad_config = VadConfig {
-                silence_threshold: 0.01,
-                frame_threshold: 0.005,
-                min_voice_frames: 6,
+                silence_threshold: 0.0025,
+                frame_threshold: 0.0015,
+                min_voice_frames: 3,
+                silence_frame_count: 12,
+                max_utterance_frames: 156,
                 ..VadConfig::default()
             };
             let mut vad = Vad::new(vad_config);
+            let mut pending_samples: Vec<i16> = Vec::with_capacity(VAD_FRAME_SAMPLES * 2);
             let mut audio_buffer: Vec<i16> = Vec::new();
             let mut frames_seen: u64 = 0;
 
+            let flush_buffer = |buf: &mut Vec<i16>| {
+                if buf.len() >= MIN_BUFFER_SAMPLES {
+                    let _ = inference_tx.blocking_send(std::mem::take(buf));
+                } else {
+                    buf.clear();
+                }
+            };
+
+            let process_vad_frame = |chunk: Vec<i16>,
+                                     vad: &mut Vad,
+                                     audio_buffer: &mut Vec<i16>,
+                                     frames_seen: &mut u64| {
+                let frame = AudioFrame {
+                    samples: chunk,
+                    timestamp_ms: 0,
+                };
+                let result = vad.process(&frame);
+
+                if let Some(transition) = result.transition {
+                    match transition {
+                        VadTransition::SpeechStarted => {
+                            let _ = vad_event_tx.blocking_send(TranscriptEvent::SpeechStarted);
+                        }
+                        VadTransition::SpeechEnded => {
+                            log::info!(
+                                "[WHISPER] flush on SpeechEnded: audio_buffer={} samples ({:.1}s)",
+                                audio_buffer.len(),
+                                audio_buffer.len() as f64 / 16_000.0,
+                            );
+                            flush_buffer(audio_buffer);
+                        }
+                    }
+                }
+
+                for voiced_frame in result.frames {
+                    audio_buffer.extend_from_slice(&voiced_frame.samples);
+                    *frames_seen += 1;
+                }
+
+                if (*frames_seen).is_multiple_of(50) && !audio_buffer.is_empty() {
+                    log::debug!(
+                        "[WHISPER] audio_buffer={} samples ({:.1}s) frames_seen={frames_seen}",
+                        audio_buffer.len(),
+                        audio_buffer.len() as f64 / 16_000.0,
+                    );
+                }
+
+                if audio_buffer.len() >= MAX_BUFFER_SAMPLES {
+                    log::warn!(
+                        "[WHISPER] flush on MAX_BUFFER ({} samples / {:.1}s) — VAD never closed",
+                        audio_buffer.len(),
+                        audio_buffer.len() as f64 / 16_000.0,
+                    );
+                    flush_buffer(audio_buffer);
+                }
+            };
+
             loop {
                 if vad_cancelled.load(Ordering::SeqCst) {
-                    if audio_buffer.len() >= MIN_BUFFER_SAMPLES {
-                        let _ = inference_tx.blocking_send(std::mem::take(&mut audio_buffer));
+                    if !pending_samples.is_empty() && !audio_buffer.is_empty() {
+                        audio_buffer.extend_from_slice(&pending_samples);
                     }
+                    flush_buffer(&mut audio_buffer);
                     break;
                 }
 
                 match audio_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(samples) => {
-                        let frame = AudioFrame { samples, timestamp_ms: 0 };
-                        let result = vad.process(&frame);
-
-                        if let Some(transition) = result.transition {
-                            match transition {
-                                VadTransition::SpeechStarted => {
-                                    let _ = vad_event_tx
-                                        .blocking_send(TranscriptEvent::SpeechStarted);
-                                }
-                                VadTransition::SpeechEnded => {
-                                    log::info!(
-                                        "[WHISPER] flush on SpeechEnded: audio_buffer={} samples ({:.1}s)",
-                                        audio_buffer.len(),
-                                        audio_buffer.len() as f64 / 16_000.0,
-                                    );
-                                    if audio_buffer.len() >= MIN_BUFFER_SAMPLES {
-                                        let _ = inference_tx
-                                            .blocking_send(std::mem::take(&mut audio_buffer));
-                                    } else {
-                                        audio_buffer.clear();
-                                    }
-                                }
-                            }
-                        }
-
-                        for frame in result.frames {
-                            audio_buffer.extend_from_slice(&frame.samples);
-                            frames_seen += 1;
-                        }
-
-                        if frames_seen.is_multiple_of(50) && !audio_buffer.is_empty() {
-                            log::debug!(
-                                "[WHISPER] audio_buffer={} samples ({:.1}s) frames_seen={frames_seen}",
-                                audio_buffer.len(),
-                                audio_buffer.len() as f64 / 16_000.0,
-                            );
-                        }
-
-                        if audio_buffer.len() >= MAX_BUFFER_SAMPLES {
-                            log::warn!(
-                                "[WHISPER] flush on MAX_BUFFER ({} samples / {:.1}s) — VAD never closed",
-                                audio_buffer.len(),
-                                audio_buffer.len() as f64 / 16_000.0,
-                            );
-                            let _ = inference_tx.blocking_send(std::mem::take(&mut audio_buffer));
+                        pending_samples.extend_from_slice(&samples);
+                        while pending_samples.len() >= VAD_FRAME_SAMPLES {
+                            let chunk: Vec<i16> =
+                                pending_samples.drain(..VAD_FRAME_SAMPLES).collect();
+                            process_vad_frame(chunk, &mut vad, &mut audio_buffer, &mut frames_seen);
                         }
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                        if audio_buffer.len() >= MIN_BUFFER_SAMPLES {
-                            let _ = inference_tx.blocking_send(std::mem::take(&mut audio_buffer));
+                        if !pending_samples.is_empty() && !audio_buffer.is_empty() {
+                            audio_buffer.extend_from_slice(&pending_samples);
                         }
+                        flush_buffer(&mut audio_buffer);
                         break;
                     }
                 }
@@ -256,7 +290,7 @@ impl SttProvider for WhisperProvider {
                     break;
                 }
 
-                let audio_f32 = i16_to_f32(&audio_i16);
+                let audio_f32 = prepare_whisper_audio(&audio_i16);
 
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
                 params.set_language(Some(
@@ -266,7 +300,7 @@ impl SttProvider for WhisperProvider {
                 params.set_print_progress(false);
                 params.set_print_special(false);
                 params.set_print_realtime(false);
-                params.set_single_segment(true);
+                params.set_single_segment(false);
                 params.set_token_timestamps(false);
                 params.set_no_speech_thold(0.6);
                 params.set_suppress_blank(true);
@@ -317,5 +351,21 @@ impl SttProvider for WhisperProvider {
 
     fn name(&self) -> &'static str {
         "whisper"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_whisper_audio_pads_short_utterances_to_one_second() {
+        let short = vec![16_384i16; 8_000];
+        let prepared = prepare_whisper_audio(&short);
+        assert_eq!(prepared.len(), WHISPER_MIN_SAMPLES);
+        assert!((prepared[0] - 0.5).abs() < 1e-4);
+        assert!((prepared[7_999] - 0.5).abs() < 1e-4);
+        assert_eq!(prepared[8_000], 0.0);
+        assert_eq!(prepared[WHISPER_MIN_SAMPLES - 1], 0.0);
     }
 }

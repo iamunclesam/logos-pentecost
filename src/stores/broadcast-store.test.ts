@@ -45,4 +45,35 @@ describe("broadcast store sync", () => {
       }),
     )
   })
+
+  it("setLiveVerse skips redundant state updates and IPC emits for equal verse data", async () => {
+    const { useBroadcastStore } = await import("./broadcast-store")
+    const listener = vi.fn()
+    const unsubscribe = useBroadcastStore.subscribe(listener)
+
+    const firstVerse = {
+      reference: "Genesis 1:1 (KJV)",
+      segments: [{ verseNumber: 1, text: "In the beginning God created the heaven and the earth." }],
+    }
+    const equalCopy = {
+      reference: "Genesis 1:1 (KJV)",
+      segments: [{ verseNumber: 1, text: "In the beginning God created the heaven and the earth." }],
+    }
+
+    useBroadcastStore.getState().setLiveVerse(firstVerse)
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(emitToMock).toHaveBeenCalledTimes(2)
+
+    // Calling again with a new object reference that has identical content should be a no-op
+    useBroadcastStore.getState().setLiveVerse(equalCopy)
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(emitToMock).toHaveBeenCalledTimes(2)
+
+    // Changing back to null should update and emit
+    useBroadcastStore.getState().setLiveVerse(null)
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(emitToMock).toHaveBeenCalledTimes(4)
+
+    unsubscribe()
+  })
 })
